@@ -1,0 +1,8 @@
+# Top-level convenience: install deps for the poker-engine bot.
+# Prefer installing from the engine’s own requirements:
+#
+#   cd poker-engine-2024 && pip install -r python_skeleton/requirements.txt
+#
+# This file mirrors those for use from repo root (e.g. pip install -r requirements.txt).
+grpcio>=1.60,<2
+grpcio-tools>=1.60,<2

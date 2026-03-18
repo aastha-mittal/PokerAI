@@ -1,0 +1,15 @@
+# Team 0: PlayerAgent, Team 1: ProbabilityAgent
+hand_number,street,active_team,team_0_bankroll,team_1_bankroll,action_type,action_amount,action_keep_1,action_keep_2,team_0_cards,team_1_cards,board_cards,team_0_discarded,team_1_discarded,team_0_bet,team_1_bet
+0,Pre-Flop,0,0,0,CALL,0,0,0,[],[],[],[],[],1,2
+0,Pre-Flop,1,0,0,CHECK,0,0,0,[],[],[],[],[],2,2
+0,Flop,1,0,0,DISCARD,0,0,1,[],[],[],[],[],2,2
+0,Flop,0,0,0,DISCARD,0,2,3,[],[],[],[],[],2,2
+0,Flop,1,0,0,CHECK,0,0,0,[],[],[],[],[],2,2
+0,Flop,0,0,0,RAISE,2,0,0,[],[],[],[],[],4,2
+0,Flop,1,0,0,CALL,0,0,0,[],[],[],[],[],4,4
+0,Turn,1,0,0,CHECK,0,0,0,[],[],[],[],[],4,4
+0,Turn,0,0,0,CHECK,0,0,0,[],[],[],[],[],4,4
+0,River,1,0,0,CHECK,0,0,0,[],[],[],[],[],4,4
+0,River,0,0,0,CHECK,0,0,0,[],[],[],[],[],4,4
+1,Pre-Flop,0,2,-2,FOLD,0,0,0,[],[],[],[],[],1,2
+1,Pre-Flop,1,1,-1,CHECK,0,0,0,[],[],[],[],[],2,2
