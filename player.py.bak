@@ -1,0 +1,236 @@
+"""
+PlayerAgent for CMU AI Poker 2026.
+
+Game: 27-card deck (9 ranks, 3 suits), 5 hole cards → discard to 2 on flop,
+5 community cards. Streets: 0=pre-flop, 1=flop (discard then bet), 2=turn, 3=river.
+SB acts first pre-flop; BB acts first post-flop (so SB has position post-flop).
+
+Strategy:
+- Monte Carlo equity for discard and betting; tight calling vs big bets.
+- Exploits typical AI-generated bots: they overcall (value-bet more, size up),
+  under-bluff (fold more to their big bets), and have belief inertia (value-heavy).
+- Street-aware: more aggressive on river when we have a strong hand; pre-flop
+  uses best 2-from-5 equity estimate.
+- Position-aware: when we have position (SB post-flop), value-bet thinner when
+  they check; when OOP, more conservative.
+"""
+import random
+from agents.agent import Agent
+from gym_env import PokerEnv, WrappedEval
+
+ActionType = PokerEnv.ActionType
+int_to_card = PokerEnv.int_to_card
+DECK_SIZE = 27
+
+# Street indices
+STREET_PREFLOP, STREET_FLOP, STREET_TURN, STREET_RIVER = 0, 1, 2, 3
+
+
+def _native_obs(observation):
+    """Convert numpy types to native Python for consistent behavior."""
+    if observation is None:
+        return {}
+    return {
+        "street": int(observation["street"]) if observation.get("street") is not None else 0,
+        "acting_agent": int(observation["acting_agent"]) if observation.get("acting_agent") is not None else 0,
+        "my_cards": [int(c) for c in observation["my_cards"]],
+        "community_cards": [int(c) for c in observation["community_cards"]],
+        "my_bet": int(observation["my_bet"]),
+        "opp_bet": int(observation["opp_bet"]),
+        "my_discarded_cards": [int(c) for c in observation["my_discarded_cards"]],
+        "opp_discarded_cards": [int(c) for c in observation["opp_discarded_cards"]],
+        "min_raise": int(observation["min_raise"]),
+        "max_raise": int(observation["max_raise"]),
+        "valid_actions": list(observation["valid_actions"]),
+        "pot_size": int(observation["pot_size"]),
+        "blind_position": int(observation.get("blind_position", 0)),
+    }
+
+
+class PlayerAgent(Agent):
+    def __name__(self):
+        return "PlayerAgent"
+
+    def __init__(self, stream: bool = True):
+        super().__init__(stream)
+        self.action_types = PokerEnv.ActionType
+        self.evaluator = WrappedEval()
+
+    def _compute_equity(
+        self,
+        my_cards,
+        community_cards,
+        opp_discarded_cards,
+        num_simulations=300,
+    ):
+        """
+        Monte Carlo equity: win probability with given hole cards and board.
+        my_cards: list of 2 ints (hole cards).
+        community_cards: list of 0–5 ints (visible board; -1 ignored).
+        opp_discarded_cards: list of 3 ints (opponent discards; -1 ignored).
+        """
+        shown = set(c for c in my_cards if c != -1)
+        for c in community_cards:
+            if c != -1:
+                shown.add(c)
+        for c in opp_discarded_cards:
+            if c != -1:
+                shown.add(c)
+
+        non_shown = [i for i in range(DECK_SIZE) if i not in shown]
+        opp_needed = 2
+        board_needed = 5 - len([c for c in community_cards if c != -1])
+
+        wins = 0
+        valid = 0
+        for _ in range(num_simulations):
+            sample_size = opp_needed + board_needed
+            if sample_size > len(non_shown):
+                continue
+            sample = random.sample(non_shown, sample_size)
+            opp_cards = sample[:opp_needed]
+            visible_board = [c for c in community_cards if c != -1]
+            full_board = visible_board + sample[opp_needed : opp_needed + board_needed]
+            if len(full_board) != 5:
+                continue
+
+            my_hand = list(map(int_to_card, my_cards))
+            opp_hand = list(map(int_to_card, opp_cards))
+            board = list(map(int_to_card, full_board))
+
+            my_rank = self.evaluator.evaluate(my_hand, board)
+            opp_rank = self.evaluator.evaluate(opp_hand, board)
+            if my_rank < opp_rank:
+                wins += 1
+            valid += 1
+
+        return wins / valid if valid > 0 else 0.5
+
+    def _preflop_equity(self, five_cards, num_sims_per_combo=60, num_combos=4):
+        """Pre-flop: we have 5 cards, no board. Estimate equity as max over a few 2-card combos."""
+        combos = [
+            (0, 1), (0, 2), (1, 2), (2, 3), (3, 4),
+        ][:num_combos]
+        best = 0.0
+        for i, j in combos:
+            eq = self._compute_equity(
+                [five_cards[i], five_cards[j]],
+                [],
+                [-1, -1, -1],
+                num_simulations=num_sims_per_combo,
+            )
+            best = max(best, eq)
+        return best
+
+    def act(self, observation, reward, terminated, truncated, info):
+        obs = _native_obs(observation)
+        my_cards_raw = obs["my_cards"]
+        my_cards = [c for c in my_cards_raw if c != -1]
+        community_cards = [c for c in obs["community_cards"] if c != -1]
+        opp_discarded = list(obs.get("opp_discarded_cards", [-1, -1, -1]))
+        valid_actions = obs["valid_actions"]
+        street = obs["street"]
+        blind_position = obs["blind_position"]
+        # We have position post-flop when we're SB (blind_position == 0): we act second.
+        have_position_postflop = (blind_position == 0 and street >= STREET_FLOP)
+
+        # --- Discard phase (street 1): choose 2 cards to keep ---
+        if valid_actions[self.action_types.DISCARD.value]:
+            if len(my_cards) != 5:
+                return (self.action_types.DISCARD.value, 0, 0, 1)
+            best_keep = (0, 1)
+            best_equity = -1.0
+            for i in range(5):
+                for j in range(i + 1, 5):
+                    keep_pair = [my_cards[i], my_cards[j]]
+                    eq = self._compute_equity(
+                        keep_pair,
+                        community_cards,
+                        opp_discarded,
+                        num_simulations=50,
+                    )
+                    if eq > best_equity:
+                        best_equity = eq
+                        best_keep = (i, j)
+            return (self.action_types.DISCARD.value, 0, best_keep[0], best_keep[1])
+
+        # --- Betting ---
+        if len(my_cards) == 5 and street == STREET_PREFLOP:
+            equity = self._preflop_equity(my_cards)
+            my_cards = my_cards[:2]
+        elif len(my_cards) != 2:
+            my_cards = my_cards[:2] if len(my_cards) >= 2 else my_cards + [my_cards[0]]
+            equity = self._compute_equity(
+                my_cards,
+                community_cards,
+                opp_discarded,
+                num_simulations=150,
+            )
+        else:
+            equity = self._compute_equity(
+                my_cards,
+                community_cards,
+                opp_discarded,
+                num_simulations=150,
+            )
+
+        continue_cost = obs["opp_bet"] - obs["my_bet"]
+        pot_size = obs["my_bet"] + obs["opp_bet"]
+        pot_odds = continue_cost / (continue_cost + pot_size) if (continue_cost + pot_size) > 0 else 0.0
+        min_raise = max(0, obs["min_raise"])
+        max_raise = max(0, obs["max_raise"])
+
+        # Tighter when facing a bet (exploit: AI bots value-bet heavily when they bet)
+        if continue_cost > 30:
+            adjusted = max(0.0, min(1.0, 0.5 + (equity - 0.5) * 0.35))
+            call_margin = 0.15
+        elif continue_cost > 10:
+            adjusted = max(0.0, min(1.0, 0.5 + (equity - 0.5) * 0.4))
+            call_margin = 0.10
+        elif continue_cost > 2:
+            adjusted = max(0.0, min(1.0, 0.5 + (equity - 0.5) * 0.5))
+            call_margin = 0.05
+        else:
+            adjusted = equity
+            call_margin = 0.0
+        if pot_size > 50 and continue_cost > 0:
+            call_margin += 0.05
+
+        # --- Exploit overcalling: value-bet more and size up on strong hands ---
+        # River with strong hand: bet bigger (they call too much)
+        is_river = street == STREET_RIVER
+        value_threshold = 0.62 if (is_river or have_position_postflop) else 0.65
+        if is_river and equity >= 0.72:
+            value_threshold = 0.58
+        # Raise size: larger when we're strong and on later streets (exploit overcalling)
+        if is_river and equity >= 0.70:
+            raise_pct = 0.55
+        elif equity >= 0.68:
+            raise_pct = 0.48
+        else:
+            raise_pct = 0.42
+        # When we have position and they check, we can value-bet a bit thinner (they overcall)
+        check_raise_prob = 0.20 if (have_position_postflop and equity >= 0.58) else 0.12
+        if equity >= value_threshold:
+            check_raise_prob = 0.35 if have_position_postflop else 0.22
+
+        if valid_actions[self.action_types.CHECK.value]:
+            if continue_cost == 0:
+                if equity >= value_threshold and valid_actions[self.action_types.RAISE.value]:
+                    if random.random() < check_raise_prob:
+                        raise_amt = min(max(int(pot_size * raise_pct), min_raise), max_raise)
+                        return (self.action_types.RAISE.value, raise_amt, 0, 0)
+                return (self.action_types.CHECK.value, 0, 0, 0)
+            if adjusted < pot_odds + call_margin:
+                return (self.action_types.FOLD.value, 0, 0, 0) if valid_actions[self.action_types.FOLD.value] else (self.action_types.CALL.value, 0, 0, 0)
+            return (self.action_types.CALL.value, 0, 0, 0)
+
+        if valid_actions[self.action_types.FOLD.value] and adjusted < pot_odds + call_margin:
+            return (self.action_types.FOLD.value, 0, 0, 0)
+        if equity >= value_threshold and valid_actions[self.action_types.RAISE.value]:
+            raise_amt = min(max(int(pot_size * raise_pct), min_raise), max_raise)
+            raise_amt = max(raise_amt, min_raise)
+            return (self.action_types.RAISE.value, raise_amt, 0, 0)
+        if valid_actions[self.action_types.CALL.value]:
+            return (self.action_types.CALL.value, 0, 0, 0)
+        return (self.action_types.FOLD.value, 0, 0, 0)
